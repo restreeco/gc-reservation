@@ -1695,7 +1695,7 @@ window.FACILITY_CONFIG = {
     rows.push(["날짜", fmtDate(b.date)]);
     rows.push(["시간", b.time]);
     rows.push(["어르신", esc(b.elderName)]);
-    rows.push([b.type === "hospital" ? "방문자" : "신청자", esc(b.applicantName) + (b.relation ? " (" + esc(b.relation) + ")" : "")]);
+    rows.push([b.type === "hospital" ? "방문자" : "신청자", esc(b.applicantName) + (b.relation ? (/[()]/.test(b.relation) ? " " + esc(b.relation) : " (" + esc(b.relation) + ")") : "")]);
     rows.push(["연락처", esc(b.phone)]);
     if (b.type === "overnight" && b.returnDate) rows.push(["복귀 예정", fmtDate(b.returnDate)]);
     if (b.type === "hospital" && b.hospitalName) rows.push(["병원/진료과", esc(b.hospitalName)]);
