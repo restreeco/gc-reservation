@@ -1,6 +1,6 @@
 /* 골든캐슬요양원 면회예약 보호자용 PWA — 서비스 워커
    © 2026 김종문 (Restree). All rights reserved. */
-const CACHE_NAME = 'gc-res-pwa-v1';
+const CACHE_NAME = 'gc-res-pwa-v2';
 const ASSETS = [
   '/gc-reservation/',
   '/gc-reservation/index.html',

@@ -903,6 +903,66 @@ window.FACILITY_CONFIG = {
   var SESSION_KEY = KEY_PREFIX + ".admin.session";
   var LOOKUP_KEY = KEY_PREFIX + ".lookup.v1";
 
+  /* ==========================================================================
+     재원·퇴소 명단(예약 차단) — 2026-12-18
+     · 서버(GET action=residentStatus&name=)로 이름 하나만 조회해 퇴소 여부를 확인하고,
+       서버가 아직 재배포 전이거나 독립 데모(연동 없음)면 이 기기에 저장된 명단으로 확인합니다.
+     · 규칙: 같은 이름의 재원자가 있으면 허용(동명이인) · 명단에 없는 신규 입소자는 허용(fail-open)
+             퇴소자 명단에만 남아 있을 때만 차단.
+     ========================================================================== */
+  var RESIDENT_BASE = String(KEY_PREFIX || "facility").replace(/_admin$|_pc$/, "");
+  var RESIDENT_KEY = RESIDENT_BASE + ".residents.v1";
+  var RESIDENT_BLOCK_MSG = "퇴소 처리된 어르신은 면회·외출·외박 예약을 접수할 수 없습니다. 시설에 문의해 주세요.";
+  function residentNormName(v) { return String(v == null ? "" : v).replace(/\s+/g, "").trim(); }
+  function residentLoadLocal() {
+    try { var a = JSON.parse(localStorage.getItem(RESIDENT_KEY) || "[]"); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+  function residentLocalBlocked(name) {
+    var n = residentNormName(name);
+    if (!n) return false;
+    var list = residentLoadLocal(), hasActive = false, hasDischarged = false;
+    (list || []).forEach(function (r) {
+      var nm = typeof r === "string" ? r : (r && r.name);
+      if (residentNormName(nm) !== n) return;
+      var st = (r && typeof r === "object" && r.status) ? String(r.status) : "퇴소";
+      if (st === "재원") hasActive = true;
+      else if (st === "퇴소") hasDischarged = true;
+    });
+    return !hasActive && hasDischarged;
+  }
+  function residentStatus(name) {
+    var nm = String(name == null ? "" : name).trim();
+    if (!nm) return Promise.resolve(null);
+    if (!settings.webAppUrl) {
+      var lb0 = residentLocalBlocked(nm);
+      return Promise.resolve({ ok: true, name: nm, status: lb0 ? "discharged" : "unknown", blocked: lb0, message: lb0 ? RESIDENT_BLOCK_MSG : "", source: "local" });
+    }
+    var url = apiUrl("action=residentStatus&name=" + encodeURIComponent(nm) + "&t=" + Date.now());
+    return fetch(url, { method: "GET", mode: "cors", cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (data) {
+        if (data && data.ok === true) return data;
+        if (residentLocalBlocked(nm)) return { ok: true, name: nm, status: "discharged", blocked: true, message: RESIDENT_BLOCK_MSG, source: "local" };
+        return null;
+      })
+      .catch(function () {
+        if (residentLocalBlocked(nm)) return { ok: true, name: nm, status: "discharged", blocked: true, message: RESIDENT_BLOCK_MSG, source: "local" };
+        return null;
+      });
+  }
+  var ELDER_ERR_DEFAULT = "어르신 성함을 입력해 주세요.";
+  var elderStatusSeq = 0;
+  function showResidentBlock(msg, quiet) {
+    var m = msg || RESIDENT_BLOCK_MSG;
+    var field = $("#fElder");
+    if (field) { var err = field.querySelector(".err"); if (err) err.textContent = m; }
+    setInvalid("#fElder", true);
+    if (quiet) return;
+    toast(m, true);
+    var el = $("#elderName");
+    if (el) { try { el.focus(); el.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) {} }
+  }
+
   /* =====================================================================
      상태
      ===================================================================== */
@@ -1534,6 +1594,28 @@ window.FACILITY_CONFIG = {
     });
   });
 
+  /* 퇴소 어르신 성함 안내 — 성함 입력칸에서 포커스가 빠질 때 먼저 확인 (2026-12-18) */
+  (function () {
+    var el = $("#elderName");
+    if (!el) return;
+    el.addEventListener("input", function () {
+      var err = $("#fElder .err");
+      if (err) err.textContent = ELDER_ERR_DEFAULT;
+      elderStatusSeq++;
+    });
+    el.addEventListener("blur", function () {
+      var nm = el.value.trim();
+      if (nm.length < 2) return;
+      var seq = ++elderStatusSeq;
+      residentStatus(nm).then(function (rs) {
+        if (seq !== elderStatusSeq) return;
+        if (!rs || (rs.status !== "discharged" && rs.blocked !== true)) return;
+        if (el.value.trim() !== nm) return;
+        showResidentBlock(rs.message, true);
+      });
+    });
+  })();
+
   $("#bookingForm").addEventListener("submit", function (e) {
     e.preventDefault();
     submitBooking();
@@ -1631,15 +1713,27 @@ window.FACILITY_CONFIG = {
       server: false
     });
 
-    markSubmitted(sig);
-    bookings.unshift(record);
-    saveBookings();
     var btn = $("#submitBtn");
+    if (btn.disabled) return;
     btn.disabled = true;
-    $("#submitLabel").textContent = "신청 중…";
+    $("#submitLabel").textContent = "확인 중…";
 
-    // 원격 저장 시도 (실패해도 이 기기에는 저장됨)
-    sendRemote(record).then(function (res) {
+    // 퇴소 어르신 예약 차단 — 서버 재원명단(또는 이 기기 명단) 확인 후 접수 (2026-12-18)
+    residentStatus(data.elderName).then(function (rs) {
+      if (rs && (rs.status === "discharged" || rs.blocked === true)) {
+        btn.disabled = false;
+        $("#submitLabel").textContent = "예약 신청하기";
+        showResidentBlock(rs.message);
+        return;
+      }
+
+      markSubmitted(sig);
+      bookings.unshift(record);
+      saveBookings();
+      $("#submitLabel").textContent = "신청 중…";
+
+      // 원격 저장 시도 (실패해도 이 기기에는 저장됨)
+      sendRemote(record).then(function (res) {
       btn.disabled = false;
       $("#submitLabel").textContent = "예약 신청하기";
       if (res && res.ok && res.booking) {
@@ -1655,9 +1749,18 @@ window.FACILITY_CONFIG = {
     }).catch(function (err) {
       btn.disabled = false;
       $("#submitLabel").textContent = "예약 신청하기";
+      if (err && err.code === "RESIDENT_DISCHARGED") {
+        // 서버가 퇴소 어르신으로 판정 → 이 기기에 넣었던 예약을 되돌리고 차단 안내
+        bookings = bookings.filter(function (b) { return b.id !== record.id; });
+        try { localStorage.removeItem(GUARD_KEY); } catch (e) {}
+        saveBookings();
+        showResidentBlock(err.message);
+        return;
+      }
       setSyncState("연결 실패 · 기기에 저장됨 (" + (err.message || err) + ")", "err");
       showSuccess(record, true);
       resetForm();
+    });
     });
   }
 
@@ -2028,6 +2131,20 @@ window.FACILITY_CONFIG = {
     if (!changed) { closeSheet(); toast("변경된 내용이 없습니다."); return; }
 
     var nowIso = new Date().toISOString();
+
+    // 퇴소 어르신은 예약 변경(새 예약 접수)도 차단 (2026-12-18)
+    residentStatus(b.elderName).then(function (rs) {
+      if (rs && (rs.status === "discharged" || rs.blocked === true)) {
+        closeSheet();
+        editCtx = null;
+        toast(rs.message || RESIDENT_BLOCK_MSG, true);
+        return;
+      }
+      continueEditSave(b, ed, applicantName, phone, relation, note, returnDate, hospitalName, nowIso);
+    });
+  }
+
+  function continueEditSave(b, ed, applicantName, phone, relation, note, returnDate, hospitalName, nowIso) {
     var data = {
       type: ed.type, date: ed.date, time: ed.time,
       applicantName: sanitizeText(applicantName, 40),
@@ -2494,7 +2611,11 @@ window.FACILITY_CONFIG = {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (data) {
-      if (!data || data.ok !== true) throw new Error((data && data.error) || "저장 실패");
+      if (!data || data.ok !== true) {
+        var e = new Error((data && data.error) || "저장 실패");
+        e.code = (data && data.code) || "";
+        throw e;
+      }
       return data;
     });
   }
@@ -2540,7 +2661,14 @@ window.FACILITY_CONFIG = {
             replaceBooking(b.id, nb);
           }
           saveBookings();
-        }).catch(function () { /* 다음에 재시도 */ });
+        }).catch(function (err) {
+          if (err && err.code === "RESIDENT_DISCHARGED") {
+            bookings = bookings.filter(function (x) { return x.id !== b.id; });
+            saveBookings();
+            return;
+          }
+          /* 다음에 재시도 */
+        });
       });
     });
     chain.then(function () { renderAdmin(); });
@@ -2862,7 +2990,7 @@ window.FACILITY_CONFIG = {
 </script>
 
 <script>
-/* 서비스 워커 등록 (배포본 전용 · 캐시 gc-res-pwa-v1) */
+/* 서비스 워커 등록 (배포본 전용 · 캐시 gc-res-pwa-v2) */
 (function () {
   if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener("load", function () {
